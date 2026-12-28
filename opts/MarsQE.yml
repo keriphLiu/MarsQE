@@ -1,0 +1,124 @@
+qf30_SMM_online:
+  note: MarsQE-lite, JPEG QF30, online SMM, 4 GPUs with 4 samples each.
+
+  dataset:
+    train:
+      ds_type: SEGTrainingSet
+      ds_opts:
+        gt_path: data/MIC/train/raw
+        lq_path: data/MIC/train/jpeg/qf30
+        seg_path: data/MIC/train/seg/qf30
+        aug:
+          if_aug: true
+          opts:
+            gt_h: 256
+            gt_w: 256
+            if_flip: true
+            if_rot: true
+      enlarge_ratio: 100
+      bs_pg: 4
+      nworker_pg: 8
+
+    val:
+      ds_type: SEGTestSet
+      ds_opts:
+        gt_path: data/MIC/val/raw
+        lq_path: data/MIC/val/jpeg/qf30
+        seg_path: data/MIC/val/seg/qf30
+
+    test:
+      ds_type: SEGTestSet
+      ds_opts:
+        gt_path: data/MIC/test/raw
+        lq_path: data/MIC/test/jpeg/qf30
+        seg_path: data/MIC/test/seg/qf30
+
+  algorithm:
+    name: MarsQEAlgorithm
+    exp_name: MarsQE_qf30_SMM_online
+
+    network:
+      net:
+        img_channel: 3
+        width: 64
+        num_nbr: 1
+        n_blks_enc_stage1: [2, 2, 2]
+        n_blks_dec_stage1: [8, 4, 2]
+        middle_num_stage1: 2
+        patch_size: 128
+        smm:
+          enabled: true
+          dict_root: data/MIC/Ref_Dict
+          codec: jpeg
+          quality: qf30
+          num_classes: 4
+          radius: 2
+          n_points: 16
+          chunk_size: 32
+
+    train:
+      seed: 7
+      if_cudnn: true
+      if_show_graph: false
+      real_bs_pg: 4
+
+      load_state:
+        if_load: true
+        opts:
+          if_load_optim: true
+          if_keep_dir: true
+          ckp_load_path: ~
+
+      if_test_baseline: true
+      inter_print: 100
+      inter_val: 5000
+
+      niter:
+        if_manually_stop: false
+        name: [run]
+        niter: [1300000]
+
+      loss:
+        run:
+          net:
+            MSELoss:
+              weight: 1.0
+              opts:
+                reduction: mean
+
+      optimizer:
+        run:
+          net:
+            name: Adam
+            opts:
+              lr: 0.0001
+              betas: [0.9, 0.999]
+
+      scheduler:
+        if_sched: true
+        run:
+          net:
+            name: CosineAnnealingLR
+            opts:
+              T_max: 1300000
+              eta_min: 0.0
+
+    val:
+      if_save_im: true
+      criterion:
+        PSNR:
+          if_focus: true
+          unit: dB
+          opts: ~
+
+    test:
+      if_save_im: true
+      if_return_each: true
+      ckp_load_path: ~
+      criterion:
+        PSNR:
+          unit: dB
+          opts: ~
+        SSIM:
+          unit: ''
+          opts: ~

@@ -1,0 +1,552 @@
+from collections import OrderedDict
+from inspect import signature
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import cv2
+from tqdm import tqdm
+from torch.nn.parallel import DistributedDataParallel as DisDP
+
+from .conversion import tensor2im
+from .system import Recorder, CUDATimer
+from .metrics import return_crit_func
+from .deep_learning import return_optimizer, return_loss_func, return_scheduler
+
+
+def _load_checkpoint(path):
+    if 'weights_only' not in signature(torch.load).parameters:
+        return torch.load(path, map_location='cpu')
+
+    if not hasattr(torch.serialization, 'safe_globals'):
+        return torch.load(path, map_location='cpu', weights_only=True)
+
+    core = np._core if hasattr(np, '_core') else np.core
+    scalar = core.multiarray.scalar
+    allowed = [scalar, np.dtype, type(np.dtype(np.float64))]
+    if scalar.__module__ != 'numpy.core.multiarray':
+        if hasattr(torch.serialization, 'get_unsafe_globals_in_checkpoint'):
+            allowed.append((scalar, 'numpy.core.multiarray.scalar'))
+        else:
+            def legacy_scalar(dtype, data):
+                return scalar(dtype, data)
+
+            legacy_scalar.__module__ = 'numpy.core.multiarray'
+            legacy_scalar.__name__ = legacy_scalar.__qualname__ = 'scalar'
+            allowed.append(legacy_scalar)
+
+    existing = set(torch.serialization.get_safe_globals())
+    with torch.serialization.safe_globals([item for item in allowed if item not in existing]):
+        return torch.load(path, map_location='cpu', weights_only=True)
+
+
+def _network_weights(state_dict):
+    weights = OrderedDict()
+    for key, value in state_dict.items():
+        if key.rsplit('.', 1)[-1] in ('total_ops', 'total_params'):
+            continue
+        name = key[7:] if key.startswith('module.') else key
+        if name in weights:
+            raise ValueError(f'Duplicate checkpoint key after removing module. prefix: {name}')
+        weights[name] = value
+    return weights
+
+
+class BaseAlg:
+    def __init__(self, opts_dict, model_cls, if_train, if_dist):
+        super().__init__()
+
+        self.opts_dict = opts_dict
+        self.if_train = if_train
+        self.if_dist = if_dist
+
+        self.model = model_cls(opts_dict=opts_dict['network'], if_train=self.if_train)
+        device = 'cuda' if self.if_train else opts_dict['test'].get('device', 'cuda')
+        for subnet, module in self.model.net.items():
+            if self.if_dist:
+                module = nn.SyncBatchNorm.convert_sync_batchnorm(module)
+            self.model.net[subnet] = module.to(device)
+
+        if self.if_train:
+            self.training_stage_lst = self.opts_dict['train']['niter']['name']
+            self.loss_lst = dict()
+            self.create_loss_func(opts_dict=self.opts_dict['train']['loss'], if_use_cuda=True)
+
+            self.optim_lst = dict()
+            self.create_optimizer(opts_dict=self.opts_dict['train']['optimizer'])
+
+            self.if_sched = self.opts_dict['train']['scheduler']['if_sched']
+            if self.if_sched:
+                self.sched_lst = dict()
+                self.create_scheduler(opts_dict=self.opts_dict['train']['scheduler'])
+
+            self.crit_lst = dict()
+            self.create_criterion(opts_dict=self.opts_dict['val']['criterion'])
+
+        else:
+            self.crit_lst = dict()
+            if self.opts_dict['test']['criterion'] is not None:
+                self.create_criterion(opts_dict=self.opts_dict['test']['criterion'])
+
+        if self.if_train:
+            _if_load = False
+
+            if self.opts_dict['train']['load_state']['if_load']:
+                ckp_load_path = self.opts_dict['train']['load_state']['opts']['ckp_load_path']
+                if ckp_load_path is None:
+                    ckp_load_path = Path('exp') / self.opts_dict['exp_name'] / 'ckp_last.pt'
+                else:
+                    ckp_load_path = Path(ckp_load_path)
+
+                if ckp_load_path.exists():
+                    _if_load = True
+
+            if not _if_load:
+                self.done_niter = 0
+                self.best_val_perfrm = None
+
+            else:
+                if_load_net = True
+                if_load_optim_ = self.opts_dict['train']['load_state']['opts']['if_load_optim']
+                if_load_optim = True if if_load_optim_ else False
+                if_load_sched = True if self.if_sched and if_load_optim_ else False
+                self.done_niter, self.best_val_perfrm = self.load_state(ckp_load_path=ckp_load_path,
+                                                                        if_load_net=if_load_net,
+                                                                        if_load_optim=if_load_optim,
+                                                                        if_load_sched=if_load_sched,
+                                                                        if_dist=self.if_dist)
+
+        else:
+            ckp_load_path = self.opts_dict['test']['ckp_load_path']
+            if ckp_load_path is None:
+                ckp_load_path = Path('exp') / self.opts_dict['exp_name'] / 'ckp_first_best.pt'
+
+            if_load_net = True
+            if_load_optim = False
+            if_load_sched = False
+            self.done_niter, _ = self.load_state(ckp_load_path=ckp_load_path, if_load_net=if_load_net,
+                                                 if_load_optim=if_load_optim, if_load_sched=if_load_sched,
+                                                 if_dist=self.if_dist)
+
+        self.model_cuda_ddp()
+
+    def accum_gradient(self, module, stage, group, data, inter_step, **_):
+        data_lq = data['lq'].cuda(non_blocking=True)
+        data_gt = data['gt'].cuda(non_blocking=True)
+        data_out = module(inp_t=data_lq, if_train=True)
+
+        num_show = 3
+        self._im_lst = dict(
+            data_lq=data['lq'][:num_show],
+            data_gt=data['gt'][:num_show],
+            generated=data_out.detach()[:num_show].cpu().clamp_(0., 1.),
+        )
+
+        loss_total = torch.tensor(0., device="cuda")
+        for loss_name in self.loss_lst[stage][group]:
+            loss_dict = self.loss_lst[stage][group][loss_name]
+            loss_unweighted = loss_dict['fn'](inp=data_out, ref=data_gt)
+
+            setattr(self, f'{loss_name}_{group}', loss_unweighted.item())
+
+            loss_ = loss_dict['weight'] * loss_unweighted
+            loss_total += loss_
+
+        loss_total /= float(inter_step)
+        loss_total.backward()
+        setattr(self, f'loss_{group}', loss_total.item())
+
+    def add_graph(self, writer, data):
+        self.set_eval_mode()
+
+        for subnet in self.model.net:
+            if self.if_dist:
+                writer.add_graph(self.model.net[subnet].module, data)
+            else:
+                writer.add_graph(self.model.net[subnet], data)
+
+    def create_criterion(self, opts_dict):
+        for crit_name in opts_dict:
+            fn = return_crit_func(crit_name, opts_dict[crit_name]['opts'])
+            unit = opts_dict[crit_name]['unit']
+            if_focus = opts_dict[crit_name]['if_focus'] if 'if_focus' in opts_dict[crit_name] else False
+            self.crit_lst[crit_name] = dict(fn=fn, unit=unit, if_focus=if_focus)
+
+    def create_loss_func(self, opts_dict, if_use_cuda=True):
+        for stage in self.training_stage_lst:
+            if stage not in self.loss_lst:
+                self.loss_lst[stage] = dict()
+
+            for group in opts_dict[stage]:
+                if group not in self.loss_lst[stage]:
+                    self.loss_lst[stage][group] = dict()
+
+                for loss_name in opts_dict[stage][group]:
+                    opts_ = opts_dict[stage][group][loss_name]['opts'] if 'opts' in opts_dict[stage][group][loss_name] \
+                        else dict()
+                    loss_func_ = return_loss_func(name=loss_name, opts=opts_)
+                    if if_use_cuda:
+                        loss_func_ = loss_func_.cuda()
+
+                    self.loss_lst[stage][group][loss_name] = dict(weight=opts_dict[stage][group][loss_name]['weight'],
+                                                                  fn=loss_func_)
+
+    def create_optimizer(self, opts_dict):
+        assert len(self.model.net) == 1, 'RE-WRITE THIS FUNC TO SUPPORT MULTI SUB-NETS!'
+
+        for stage in self.training_stage_lst:
+            if stage not in self.optim_lst:
+                self.optim_lst[stage] = dict()
+
+            for group in opts_dict[stage]:
+                if group not in self.optim_lst[stage]:
+                    self.optim_lst[stage][group] = dict()
+
+                opts_dict_ = dict(
+                    name=opts_dict[stage][group]['name'],
+                    params=self.model.net[self.model.infer_subnet].parameters(),
+                    opts=opts_dict[stage][group]['opts'],
+                )
+                optim_ = return_optimizer(**opts_dict_)
+                self.optim_lst[stage][group] = optim_
+
+    def create_scheduler(self, opts_dict):
+        for stage in self.training_stage_lst:
+            self.sched_lst[stage] = dict() if stage not in self.sched_lst else self.sched_lst[stage]
+
+            for group in opts_dict[stage]:
+                self.sched_lst[stage][group] = dict() if group not in self.sched_lst[stage] \
+                    else self.sched_lst[stage][group]
+
+                opts_dict_ = dict(
+                    name=opts_dict[stage][group]['name'],
+                    optim=self.optim_lst[stage][group],
+                    opts=opts_dict[stage][group]['opts'],
+                )
+                sched_ = return_scheduler(**opts_dict_)
+                self.sched_lst[stage][group] = sched_
+
+    def load_state(self, ckp_load_path, if_load_net=True, if_load_optim=False, if_load_sched=False, if_dist=True):
+        states = _load_checkpoint(ckp_load_path)
+
+        if if_load_net:
+            for subnet, module in self.model.net.items():
+                if isinstance(module, DisDP):
+                    module = module.module
+                module.load_state_dict(_network_weights(states['network'][subnet]), strict=True)
+
+        if if_load_sched:
+            for stage in self.training_stage_lst:
+                for group, scheduler in self.sched_lst[stage].items():
+                    scheduler.load_state_dict(states['sched'][stage][group])
+
+        if if_load_optim:
+            for stage in self.training_stage_lst:
+                for group, optimizer in self.optim_lst[stage].items():
+                    optimizer.load_state_dict(states['optim'][stage][group])
+
+        idx_iter = states['idx_iter']
+        best_val_perfrm = states['best_val_perfrm']
+
+        del states
+        torch.cuda.empty_cache()
+
+        print(f'ckp [{ckp_load_path}] loaded.')
+        return idx_iter, best_val_perfrm
+
+    def model_cuda_ddp(self):
+        if self.if_dist:
+            for subnet, module in self.model.net.items():
+                self.model.net[subnet] = DisDP(
+                    module, device_ids=[torch.cuda.current_device()],
+                    broadcast_buffers=getattr(module, 'smm', None) is None)
+
+    def save_state(self, ckp_save_path, best_val_perfrm, idx_iter, if_sched):
+        if isinstance(best_val_perfrm, dict) and isinstance(best_val_perfrm.get('perfrm'), np.generic):
+            best_val_perfrm = dict(best_val_perfrm, perfrm=best_val_perfrm['perfrm'].item())
+        states = dict(idx_iter=idx_iter, best_val_perfrm=best_val_perfrm, network=None, optim=dict(), sched=dict())
+
+        states['network'] = dict()
+        for subnet in self.model.net:
+            states['network'][subnet] = self.model.net[subnet].state_dict()
+
+        for stage in self.training_stage_lst:
+            if stage not in states['optim']:
+                states['optim'][stage] = dict()
+            if stage not in states['sched']:
+                states['sched'][stage] = dict()
+
+            for group in self.optim_lst[stage]:
+                states['optim'][stage][group] = self.optim_lst[stage][group].state_dict()
+
+                if if_sched:
+                    states['sched'][stage][group] = self.sched_lst[stage][group].state_dict()
+
+        torch.save(states, ckp_save_path)
+
+    def set_eval_mode(self):
+        for subnet in self.model.net:
+            self.model.net[subnet].eval()
+
+    def set_train_mode(self):
+        for subnet in self.model.net:
+            self.model.net[subnet].train()
+
+    @torch.no_grad()
+    def test(self, data_fetcher, num_samples, if_baseline=False, if_return_each=False, img_save_folder=None,
+             if_train=True):
+        from thop import profile
+        input_image = torch.randn(1, 3, 1152, 1536).cuda()
+        flops, num_params = profile(self.model.net[self.model.infer_subnet], inputs=(input_image,))
+        print(f'model is created with {num_params} params and {flops} FLOPS.')
+
+        if if_baseline or if_train:
+            assert self.crit_lst is not None, 'NO METRICS!'
+
+        if self.crit_lst is not None:
+            if_tar_only = False
+            msg = 'dst vs. src | ' if if_baseline else 'tar vs. src | '
+        else:
+            if_tar_only = True
+            msg = 'only get dst | '
+
+        report_dict = None
+
+        recorder_dict = dict()
+        for crit_name in self.crit_lst:
+            recorder_dict[crit_name] = Recorder()
+
+        write_dict_lst = []
+        timer = CUDATimer()
+
+        self.set_eval_mode()
+
+        data_fetcher.reset()
+        test_data = data_fetcher.next()
+        assert len(test_data['name']) == 1, 'ONLY SUPPORT bs==1!'
+
+        pbar = tqdm(total=num_samples, ncols=100)
+
+        while test_data is not None:
+            im_lq = test_data['lq'].cuda(non_blocking=True)
+            im_name = test_data['name'][0]
+
+            timer.start_record()
+            if if_tar_only:
+                im_out = self.model.net[self.model.infer_subnet](inp_t=im_lq, if_train=False).clamp_(0., 1.)
+                timer.record_inter()
+            else:
+                im_gt = test_data['gt'].cuda(non_blocking=True)
+                if if_baseline:
+                    im_out = im_lq
+                else:
+                    im_out = self.model.net[self.model.infer_subnet](inp_t=im_lq, if_train=False).clamp_(0., 1.)
+                timer.record_inter()
+
+                _msg = f'{im_name} | '
+
+                for crit_name in self.crit_lst:
+                    crit_fn = self.crit_lst[crit_name]['fn']
+                    crit_unit = self.crit_lst[crit_name]['unit']
+
+                    perfm = crit_fn(torch.squeeze(im_out, 0), torch.squeeze(im_gt, 0))
+                    recorder_dict[crit_name].record(perfm)
+
+                    _msg += f'[{perfm:.3e}] {crit_unit:s} | '
+
+                _msg = _msg[:-3]
+                if if_return_each:
+                    msg += _msg + '\n'
+                pbar.set_description(_msg)
+
+            if img_save_folder is not None:
+                im = tensor2im(torch.squeeze(im_out, 0))
+                save_path = img_save_folder / (str(im_name) + '.png')
+                cv2.imwrite(str(save_path), im)
+
+            pbar.update()
+            test_data = data_fetcher.next()
+        pbar.close()
+
+        if not if_tar_only:
+            for crit_name in self.crit_lst:
+                crit_unit = self.crit_lst[crit_name]['unit']
+                crit_if_focus = self.crit_lst[crit_name]['if_focus']
+
+                ave_perfm = recorder_dict[crit_name].get_ave()
+                msg += f'{crit_name} | [{ave_perfm:.3e}] {crit_unit} | '
+
+                write_dict_lst.append(dict(tag=f'{crit_name} (val)', scalar=ave_perfm))
+
+                if crit_if_focus:
+                    report_dict = dict(ave_perfm=ave_perfm, lsb=self.crit_lst[crit_name]['fn'].lsb)
+
+        ave_fps = 1. / timer.get_ave_inter()
+        msg += f'ave. fps | [{ave_fps:.1f}]'
+        if if_train:
+            assert report_dict is not None
+            return msg.rstrip(), write_dict_lst, report_dict
+        else:
+            return msg.rstrip()
+
+    @torch.no_grad()
+    def tta_test(self, data_fetcher, num_samples, if_baseline=False, if_return_each=False, img_save_folder=None,
+             if_train=True):
+        if if_baseline or if_train:
+            assert self.crit_lst is not None, 'NO METRICS!'
+
+        if self.crit_lst is not None:
+            if_tar_only = False
+            msg = 'dst vs. src | ' if if_baseline else 'tar vs. src | '
+        else:
+            if_tar_only = True
+            msg = 'only get dst | '
+
+        report_dict = None
+
+        recorder_dict = dict()
+        for crit_name in self.crit_lst:
+            recorder_dict[crit_name] = Recorder()
+
+        write_dict_lst = []
+        timer = CUDATimer()
+
+        self.set_eval_mode()
+
+        data_fetcher.reset()
+        test_data = data_fetcher.next()
+        assert len(test_data['name']) == 1, 'ONLY SUPPORT bs==1!'
+
+        pbar = tqdm(total=num_samples, ncols=100)
+
+        def tensor2numpy(t):
+            t = t.squeeze(0)
+            t = t.permute(1, 2, 0)
+            t = t.clone().detach().cpu().numpy()
+            return t
+
+        def numpy2tensor(n):
+            n = torch.tensor(n)
+            n = n.permute(2, 0, 1)
+            n = n.unsqueeze(0)
+            return n.cuda(non_blocking=True)
+
+        def tta_model(model, inp, if_flip=True, if_rot=True):
+            result = []
+            if if_flip:
+                inp_temp = cv2.flip(tensor2numpy(inp),-1)
+                out_temp = model(inp_t=numpy2tensor(inp_temp), if_train=False).clamp_(0., 1.)
+                out_temp = tensor2numpy(out_temp)
+                out_temp = cv2.flip(out_temp,-1)
+                result.append(out_temp)
+            if if_rot:
+                for i in range(3):
+                    inp_temp = cv2.rotate(tensor2numpy(inp), i)
+                    out_temp = model(inp_t=numpy2tensor(inp_temp), if_train=False).clamp_(0., 1.)
+                    out_temp = tensor2numpy(out_temp)
+                    if i == 0:
+                        out_temp = cv2.rotate(out_temp, 2)
+                    elif i == 1:
+                        out_temp = cv2.rotate(out_temp, 1)
+                    elif i == 2:
+                        out_temp = cv2.rotate(out_temp, 0)
+                    result.append(out_temp)
+
+            out = model(inp_t=inp, if_train=False).clamp_(0., 1.)
+            out = tensor2numpy(out)
+            for r in result:
+                out += r
+            out = out/(1+len(result))
+            return numpy2tensor(out)
+
+        while test_data is not None:
+            im_lq = test_data['lq'].cuda(non_blocking=True)
+            im_name = test_data['name'][0]
+
+            timer.start_record()
+            if if_tar_only:
+                im_out = tta_model(self.model.net[self.model.infer_subnet],im_lq)
+                timer.record_inter()
+            else:
+                im_gt = test_data['gt'].cuda(non_blocking=True)
+                if if_baseline:
+                    im_out = im_lq
+                else:
+                    im_out = tta_model(self.model.net[self.model.infer_subnet],im_lq)
+                timer.record_inter()
+                _msg = f'{im_name} | '
+
+                for crit_name in self.crit_lst:
+                    crit_fn = self.crit_lst[crit_name]['fn']
+                    crit_unit = self.crit_lst[crit_name]['unit']
+
+                    perfm = crit_fn(torch.squeeze(im_out, 0), torch.squeeze(im_gt, 0))
+                    recorder_dict[crit_name].record(perfm)
+
+                    _msg += f'[{perfm:.3e}] {crit_unit:s} | '
+
+                _msg = _msg[:-3]
+                if if_return_each:
+                    msg += _msg + '\n'
+                pbar.set_description(_msg)
+
+            if img_save_folder is not None:
+                im = tensor2im(torch.squeeze(im_out, 0))
+                save_path = img_save_folder / (str(im_name) + '.png')
+                cv2.imwrite(str(save_path), im)
+
+            pbar.update()
+            test_data = data_fetcher.next()
+        pbar.close()
+
+        if not if_tar_only:
+            for crit_name in self.crit_lst:
+                crit_unit = self.crit_lst[crit_name]['unit']
+                crit_if_focus = self.crit_lst[crit_name]['if_focus']
+
+                ave_perfm = recorder_dict[crit_name].get_ave()
+                msg += f'{crit_name} | [{ave_perfm:.3e}] {crit_unit} | '
+
+                write_dict_lst.append(dict(tag=f'{crit_name} (val)', scalar=ave_perfm))
+
+                if crit_if_focus:
+                    report_dict = dict(ave_perfm=ave_perfm, lsb=self.crit_lst[crit_name]['fn'].lsb)
+
+        ave_fps = 1. / timer.get_ave_inter()
+        msg += f'ave. fps | [{ave_fps:.1f}]'
+        if if_train:
+            assert report_dict is not None
+            return msg.rstrip(), write_dict_lst, report_dict
+        else:
+            return msg.rstrip()
+
+    def update_params(self, stage, data, if_step, inter_step, additional):
+        msg = ''
+        tb_write_dict_lst = []
+        for group in self.optim_lst[stage]:
+            self.accum_gradient(module=self.model.net[self.model.infer_subnet], stage=stage, group=group, data=data,
+                                inter_step=inter_step, additional=additional)
+
+            item_ = getattr(self, f'loss_{group}')
+            msg += f'{group} loss: [{item_:.3e}] | '
+            tb_write_dict_lst.append(dict(tag=f'loss_{group}', scalar=item_))
+
+            for loss_name in self.loss_lst[stage][group]:
+                item_ = getattr(self, f'{loss_name}_{group}')
+                msg += f"{loss_name}_{group}: [{item_:.3e}] | "
+                tb_write_dict_lst.append(dict(tag=f'{loss_name}_{group}', scalar=item_))
+
+            if if_step:
+                self.optim_lst[stage][group].step()
+
+                item_ = self.optim_lst[stage][group].param_groups[0]['lr']
+                msg += f"lr_{group}: [{item_:.3e}] | "
+                tb_write_dict_lst.append(dict(tag=f'lr_{group}', scalar=item_))
+
+                self.optim_lst[stage][group].zero_grad()
+
+            if self.if_sched:
+                self.sched_lst[stage][group].step()
+
+        return msg[:-3], tb_write_dict_lst, self._im_lst
